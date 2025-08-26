@@ -1,0 +1,36 @@
+{
+  "name": "node-kube-app",
+  "version": "1.0.0",
+  "description": "Node.js app with hello world and counter endpoints with AWS metrics",
+  "main": "src/server.js",
+  "type": "module",
+  "packageManager": "pnpm@9.0.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=8.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test",
+    "lint": "eslint src/",
+    "format": "prettier --write src/",
+    "clean": "rm -rf node_modules pnpm-lock.yaml",
+    "reinstall": "pnpm run clean && pnpm install"
+  },
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.21.2",
+    "@aws-sdk/client-cloudwatch": "^3.705.0",
+    "dotenv": "^17.2.1",
+    "helmet": "^8.1.0",
+    "cors": "^2.8.5",
+    "compression": "^1.8.1"
+  },
+  "devDependencies": {
+    "eslint": "^9.30.0",
+    "prettier": "^3.6.0",
+    "nodemon": "^3.0.2"
+  }
+}

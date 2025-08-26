@@ -1,0 +1,17 @@
+apiVersion: v2
+name: node-kube-app
+description: A Helm chart for Node.js Kubernetes application
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - nodejs
+  - express
+  - kubernetes
+  - monitoring
+home: https://github.com/your-org/node-kube
+sources:
+  - https://github.com/your-org/node-kube
+maintainers:
+  - name: DevOps Team
+    email: devops@example.com

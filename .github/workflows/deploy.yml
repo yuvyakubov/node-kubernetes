@@ -1,0 +1,284 @@
+name: Deploy Node.js App to EKS
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  AWS_REGION: us-west-2
+  ECR_REPOSITORY: node-kube-app
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+        cache-dependency-path: node_service/package.json
+
+    - name: Setup pnpm
+      uses: pnpm/action-setup@v4
+      with:
+        version: 9.0.0
+
+    - name: Install dependencies
+      run: |
+        cd node_service
+        pnpm install --frozen-lockfile
+
+    - name: Run tests
+      run: |
+        cd node_service
+        pnpm test
+
+    - name: Run linting
+      run: |
+        cd node_service
+        pnpm lint
+
+  determine-environment:
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+      cluster-name: ${{ steps.env.outputs.cluster-name }}
+    steps:
+    - name: Determine environment
+      id: env
+      run: |
+        if [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
+          echo "environment=production" >> $GITHUB_OUTPUT
+          echo "cluster-name=node-kube-production-cluster" >> $GITHUB_OUTPUT
+        elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
+          echo "environment=development" >> $GITHUB_OUTPUT
+          echo "cluster-name=node-kube-development-cluster" >> $GITHUB_OUTPUT
+        else
+          echo "environment=development" >> $GITHUB_OUTPUT
+          echo "cluster-name=node-kube-development-cluster" >> $GITHUB_OUTPUT
+        fi
+
+  build-and-push:
+    needs: [test, determine-environment]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    outputs:
+      image: ${{ steps.build-image.outputs.image }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v2
+
+    - name: Build, tag, and push image to Amazon ECR
+      id: build-image
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        IMAGE_TAG: ${{ github.sha }}
+        ENVIRONMENT: ${{ needs.determine-environment.outputs.environment }}
+      run: |
+        cd node_service
+        
+        # Build the Docker image
+        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$ENVIRONMENT-latest .
+        
+        # Push both tags
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:$ENVIRONMENT-latest
+        
+        echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  deploy-to-eks:
+    needs: [build-and-push, determine-environment]
+    runs-on: ubuntu-latest
+    environment: ${{ needs.determine-environment.outputs.environment }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Setup kubectl
+      uses: azure/setup-kubectl@v3
+      with:
+        version: 'v1.28.0'
+
+    - name: Setup Helm
+      uses: azure/setup-helm@v3
+      with:
+        version: 'v3.12.0'
+
+    - name: Update kubeconfig
+      run: |
+        aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ needs.determine-environment.outputs.cluster-name }}
+
+    - name: Deploy to EKS with Helm
+      env:
+        IMAGE: ${{ needs.build-and-push.outputs.image }}
+        ENVIRONMENT: ${{ needs.determine-environment.outputs.environment }}
+      run: |
+        cd node_service
+        
+        # Extract image repository and tag from the full image path
+        IMAGE_REPOSITORY=$(echo $IMAGE | cut -d':' -f1)
+        IMAGE_TAG=$(echo $IMAGE | cut -d':' -f2)
+        
+        # Determine values file based on environment
+        VALUES_FILE="helm/node-kube-app/values-dev.yaml"
+        if [[ "$ENVIRONMENT" == "production" ]]; then
+          VALUES_FILE="helm/node-kube-app/values-prod.yaml"
+        fi
+        
+        # Deploy or upgrade using Helm
+        helm upgrade --install node-kube-app \
+          ./helm/node-kube-app \
+          --values $VALUES_FILE \
+          --set image.repository=$IMAGE_REPOSITORY \
+          --set image.tag=$IMAGE_TAG \
+          --set app.environment=$ENVIRONMENT \
+          --namespace default \
+          --wait \
+          --timeout=300s
+
+    - name: Verify deployment
+      run: |
+        echo "=== Helm Release Status ==="
+        helm status node-kube-app
+        
+        echo "=== Pods ==="
+        kubectl get pods -l app.kubernetes.io/name=node-kube-app
+        
+        echo "=== Services ==="
+        kubectl get services -l app.kubernetes.io/name=node-kube-app
+        
+        echo "=== Ingress ==="
+        kubectl get ingress -l app.kubernetes.io/name=node-kube-app 2>/dev/null || echo "No ingress found"
+        
+        echo "=== HPA ==="
+        kubectl get hpa -l app.kubernetes.io/name=node-kube-app 2>/dev/null || echo "No HPA found"
+        
+        # Check if pods are running
+        kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=node-kube-app --timeout=300s
+        
+        echo "=== Deployment successful ==="
+
+  infrastructure-backend:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[deploy-backend]')
+    defaults:
+      run:
+        working-directory: infrastructure/backend-setup
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: 1.5.0
+
+    - name: Terraform Init
+      run: terraform init
+
+    - name: Terraform Plan
+      run: terraform plan -no-color
+
+    - name: Terraform Apply
+      run: terraform apply -auto-approve
+
+  infrastructure-development:
+    needs: determine-environment
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop' && contains(github.event.head_commit.message, '[deploy-infra]')
+    defaults:
+      run:
+        working-directory: infrastructure/environments/development
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: 1.5.0
+
+    - name: Terraform Init
+      run: terraform init
+
+    - name: Terraform Plan
+      run: terraform plan -no-color
+
+    - name: Terraform Apply
+      run: terraform apply -auto-approve
+
+  infrastructure-production:
+    needs: determine-environment
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[deploy-infra]')
+    defaults:
+      run:
+        working-directory: infrastructure/environments/production
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: 1.5.0
+
+    - name: Terraform Init
+      run: terraform init
+
+    - name: Terraform Plan
+      run: terraform plan -no-color
+
+    - name: Terraform Apply
+      run: terraform apply -auto-approve

@@ -1,0 +1,65 @@
+# Development environment specific values
+# These values override the default values.yaml for development
+
+replicaCount: 1
+
+image:
+  repository: node-kube-app
+  tag: "dev"
+  pullPolicy: Always
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 3
+
+# Application specific configuration
+app:
+  environment: development
+  
+# ConfigMap data for development
+config:
+  NODE_ENV: development
+  PORT: "3000"
+  LOG_LEVEL: debug
+  METRICS_ENABLED: "true"
+
+# Health check configuration - more lenient for dev
+healthCheck:
+  initialDelaySeconds: 15
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 5
+
+readinessProbe:
+  initialDelaySeconds: 5
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 5
+
+livenessProbe:
+  initialDelaySeconds: 30
+  periodSeconds: 30
+  timeoutSeconds: 10
+  failureThreshold: 5
+
+# Development ingress configuration (if needed)
+ingress:
+  enabled: false
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+  hosts:
+    - host: dev.node-kube-app.local
+      paths:
+        - path: /
+          pathType: Prefix
